@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.vault_src/
+staging/
+public/
+.DS_Store

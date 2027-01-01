@@ -1,6 +1,6 @@
 # Quartz / GitHub Pages 備用發佈通道 — 規劃
 
-> 狀態：規劃定版，尚未實作（2027-01-01）
+> 狀態：MVP 實作完成（待擁有者完成 GitHub secret / Pages 設定與首次手動觸發驗證，2027-01-01）
 > 本文件只記錄規劃，不含任何 token 或 secret 值。
 
 ## 背景：兩條獨立的發佈通道
@@ -19,34 +19,41 @@
 
 ## 決策摘要（2026-12-30 至 2027-01-01）
 
-1. **Markdown 集中一版**：所有 Markdown 只存在 private 的 `FireWolf-Log/blog-vault`，
+1. **Markdown 集中一版（放 `blog-vault` 根目錄）**：所有 Markdown 只存在 private 的
+   `FireWolf-Log/blog-vault`，直接放在 repo 根目錄下（不另設 `content/` 子目錄），
    不在 public repo 留第二份副本，避免版本分歧。
 2. **引擎用 notes-only 形態**：不把 Quartz 整包程式碼複製進 repo，
    只用 Quartz 官方 GitHub Action 在 CI build；客製限於 config 與樣式。
-3. **`blog` repo 不放 Markdown、也不 commit artifact**：只放 deploy workflow
-   與說明文件；build 產物只存在 GitHub Pages 部署裡。
-4. **用 read-only PAT 讓 CI 讀 blog-vault**：備用、暫時、偶爾分享的前提下，
+3. **`blog-vault` 與 GitHub Pages 完全解耦**：所有 GitHub Pages / Quartz 相關檔案
+   （`quartz.config.yaml`、`quartz.lock.json`、export script、測試與 deploy workflow）
+   全放在本 repo（`blog`）；`blog-vault` 不放任何 GitHub Pages 相關檔案，只當正本來源。
+4. **`blog` repo 不放 Markdown、也不 commit artifact**：本 repo 只放設定、腳本、
+   假資料測試、workflow 與說明文件；不放任何真實筆記或私人資訊，build 產物只存在
+   GitHub Pages 部署裡。
+5. **用 read-only PAT 讓 CI 讀 blog-vault**：備用、暫時、偶爾分享的前提下，
    有到期日的 fine-grained PAT 風險可控（見「風險與緩解」）。
-5. **手動觸發**：workflow 只用 `workflow_dispatch`，不掛 push / PR。
+6. **手動觸發**：workflow 只用 `workflow_dispatch`，不掛 push / PR。
 
 ## 架構
 
 ```text
-blog-vault (private，正本)
-├── content/                    所有 Markdown（含 private），Obsidian vault
-└── site/github-pages/
-    ├── quartz.config.yaml      Quartz 設定（extends: default，只寫差異）
-    ├── quartz.lock.json        plugin 版本鎖定（可選，建議）
-    └── export script           fail-closed export + leak check
+blog-vault (private，正本，Obsidian vault)
+├── *.md / <子資料夾>/          所有 Markdown 筆記（含 private）直接放根目錄下
+├── index.md                    公開首頁（標 visibility: public）
+└── （不含任何 GitHub Pages / Quartz 相關檔案）
 
 blog (public，本 repo)
 ├── PLAN.md                     本文件
 ├── README.md                   通道說明（實作時改寫）
+├── quartz.config.yaml          Quartz 設定（extends: default，只寫差異）
+├── quartz.lock.json            plugin 版本鎖定（可選，建議）
+├── scripts/                    fail-closed export script + leak check + 假資料測試
 └── .github/workflows/deploy.yml
 
 GitHub Actions runner（手動觸發）
-  checkout blog-vault（read-only PAT）
-    → export staging（只出 visibility: public）
+  checkout blog（本 repo：workflow、Quartz 設定、export script）
+  checkout blog-vault（read-only PAT，只當資料來源）
+    → export staging（從 blog-vault 根目錄掃描，套用排除清單，只出 visibility: public）
     → staging leak check
     → Quartz build（釘版）
     → artifact leak check
@@ -64,11 +71,15 @@ blog-vault 與 CI runner 的暫存區。
 
 Export 規則（fail-closed，2026-12-30 本機原型已驗證）：
 
+- 掃描來源為 `blog-vault` 根目錄，並套用明確的排除清單（例如 `site/`、`scripts/`、
+  `docs/`、`.obsidian/`、`.trash/`、`.github/`、`node_modules/`，以及根目錄系統檔
+  `README.md`、`AGENTS.md`、`MEMORY.md` 等），避免系統檔被當成筆記處理或在 leak
+  check 造成誤報。
 - 只匯出 `visibility: public` 且非 `draft: true` 的筆記；沒標記 = 不匯出。
 - Frontmatter 用 allowlist 重建（title / date / created / tags / aliases /
   description），寫入 Quartz 的 `publish: true`；
   `visibility`、`syndicate`、`posted` 等內部欄位不進 staging。
-- 附件只帶被公開筆記引用到的，路徑一併改寫。
+- 附件只帶被公開筆記引用到的，路徑以 `blog-vault` 根目錄為基準一併改寫。
 - 公開筆記 wikilink 到非公開筆記 → 整批中止，列出連結待修，
   不默默斷鏈、不洩漏 private 標題。
 - Leak check 掃 staging 與 build artifact（含搜尋索引、RSS、sitemap）：
@@ -106,7 +117,7 @@ Export 規則（fail-closed，2026-12-30 本機原型已驗證）：
 
 ## 手動發佈流程
 
-1. 在 blog-vault 把要分享的筆記標 `visibility: public`
+1. 在 blog-vault 根目錄（或其筆記子資料夾）把要分享的筆記標 `visibility: public`
    （frontmatter 至少含 title 與 date；staging 沒有 git history，
    日期靠 frontmatter），commit 到 blog-vault。
 2. 到本 repo 的 Actions 手動觸發 deploy workflow。
@@ -118,9 +129,10 @@ Export 規則（fail-closed，2026-12-30 本機原型已驗證）：
 ## MVP 實作步驟
 
 1. 本 repo 現有狀態（README、`test_instagram_api.py`）先打 archive tag 保存。
-2. Export script 與測試從本機原型搬進 blog-vault `site/github-pages/`，
-   補上首頁來源（blog-vault 內一篇標公開的 `index.md`，不在本 repo 手寫）。
-3. 寫 `quartz.config.yaml`：pageTitle、baseUrl、ExplicitPublish、
+2. Export script 與測試（僅使用假 fixture）從本機原型搬進本 repo `scripts/`，
+   掃描來源改為 `blog-vault` 根目錄並加上系統目錄／系統檔排除清單；
+   補上首頁來源（`blog-vault` 根目錄一篇標公開的 `index.md`，不在本 repo 手寫）。
+3. 在本 repo 寫 `quartz.config.yaml`：pageTitle、baseUrl、ExplicitPublish、
    `publishAssets: referenced`，其餘跟官方預設。
 4. 寫本 repo 的 deploy workflow；改寫 README 說明本通道定位。
 5. 擁有者建立 PAT 並填入 secret（見上）。
@@ -135,6 +147,10 @@ Export 規則（fail-closed，2026-12-30 本機原型已驗證）：
   Actions 釘版。備用暫時通道、分享量少，此暴露面可接受；
   若通道變成長期或分享量變大，重新評估改成本機 build（零鑰匙）
   或 workflow 移到 blog-vault 私有側、鑰匙只寫 public repo。
+- **Public repo 檔案衛生與 schema 同步**：`quartz.config.yaml`、export script
+  與測試放在 public 的 `blog` repo，測試只能使用假 fixture，不可出現真實私人筆記
+  名稱、內容或秘密；若 `blog-vault` 變更 frontmatter 欄位或根目錄系統檔清單，
+  須同步更新本 repo 的 export script。
 - **第三方 Action 供應鏈**：釘版號，不跟浮動 tag。
 - **Quartz 升級破壞**：釘版，偶爾發佈的站最怕 latest 默默改預設。
 - **PAT 過期忘記**：到期前提醒；過期只會讓 workflow 失敗，不會洩漏。

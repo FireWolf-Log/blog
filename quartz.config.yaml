@@ -1,0 +1,28 @@
+extends: default
+
+configuration:
+  pageTitle: FireWolf Notes
+  pageTitleSuffix: ""
+  locale: zh-TW
+  baseUrl: firewolf-log.github.io/blog
+  analytics: null
+  publishAssets: referenced
+
+plugins:
+  # Second-layer defense: only build notes explicitly marked publish: true by export_notes.py
+  - source: "@quartz-community/explicit-publish"
+    enabled: true
+
+  # Staging has no git history; rely on frontmatter dates only
+  - source: "@quartz-community/created-modified-date"
+    enabled: true
+    options:
+      defaultDateType: published
+      priority:
+        - frontmatter
+
+  - source: "@quartz-community/footer"
+    enabled: true
+    options:
+      links:
+        GitHub: https://github.com/FireWolf-Log/blog
