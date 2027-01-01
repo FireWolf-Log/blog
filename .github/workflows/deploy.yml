@@ -1,0 +1,102 @@
+name: Deploy Quartz site to GitHub Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify BLOG_VAULT_READ_TOKEN secret is set
+        env:
+          HAS_TOKEN: ${{ secrets.BLOG_VAULT_READ_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::Missing repository secret BLOG_VAULT_READ_TOKEN (fine-grained read-only PAT for FireWolf-Log/blog-vault)."
+            exit 1
+          fi
+
+      - name: Checkout blog config and scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout private blog-vault (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FireWolf-Log/blog-vault
+          token: ${{ secrets.BLOG_VAULT_READ_TOKEN }}
+          path: .vault_src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install script dependencies
+        run: python3 -m pip install --no-cache-dir -r scripts/requirements.txt
+
+      - name: Export public notes to staging (fail-closed)
+        run: |
+          python3 scripts/export_notes.py export \
+            --source .vault_src \
+            --staging "${{ runner.temp }}/staging" \
+            --manifest "${{ runner.temp }}/manifest.json" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove private vault checkout before third-party build
+        if: always()
+        run: rm -rf .vault_src
+
+      - name: Run staging privacy-leak check
+        run: |
+          python3 scripts/export_notes.py check-staging \
+            --staging "${{ runner.temp }}/staging" \
+            --manifest "${{ runner.temp }}/manifest.json"
+
+      - name: Build Quartz site (pinned v5.6.0)
+        id: quartz
+        uses: quartz-community/action@3bece8acc3f94316e0f0962d70d22f98125c52bc # v1.0.2
+        with:
+          quartz-version: "v5.6.0"
+          directory: "${{ runner.temp }}/staging"
+          config: "quartz.config.yaml"
+          output: "${{ runner.temp }}/public"
+          upload-pages-artifact: false
+
+      - name: Run build artifact privacy-leak check
+        run: |
+          python3 scripts/export_notes.py check-artifact \
+            --artifact "${{ steps.quartz.outputs.output }}" \
+            --manifest "${{ runner.temp }}/manifest.json"
+
+      - name: Clean up temporary manifest
+        if: always()
+        run: rm -f "${{ runner.temp }}/manifest.json"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: "${{ steps.quartz.outputs.output }}"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
