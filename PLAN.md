@@ -13,11 +13,11 @@
 | 引擎 | Astro（原規格） | Quartz（現成引擎，notes-only 形態） |
 | 媒體 | Cloudflare R2 | 筆記引用的附件隨 build 帶出 |
 | 節奏 | 定期部署 | 手動觸發，偶爾發佈 |
-| 選文 | `visibility: public` 的內容 | 同一道門之內再挑選的更窄子集 |
+| 選文 | `publish_sns` 含 `cf-pages` 且具合法 `id` | `publish_sns` 含 `gh-pages` 且具合法 `id` |
 
-兩條通道選文與節奏獨立；任何一條都不得發佈未明確標記公開的內容。
+兩條通道共用同一套極簡 Frontmatter Schema（`id` + `publish_sns`），選文與節奏獨立；任何一條都不得發佈未明確標記對應通道的內容。
 
-## 決策摘要（2026-12-30 至 2027-01-01）
+## 決策摘要（2026-12-30 至 2027-01-02）
 
 1. **Markdown 集中一版（放 `blog-vault` 根目錄）**：所有 Markdown 只存在 private 的
    `FireWolf-Log/blog-vault`，直接放在 repo 根目錄下（不另設 `content/` 子目錄），
@@ -33,13 +33,18 @@
 5. **用 read-only PAT 讓 CI 讀 blog-vault**：備用、暫時、偶爾分享的前提下，
    有到期日的 fine-grained PAT 風險可控（見「風險與緩解」）。
 6. **手動觸發**：workflow 只用 `workflow_dispatch`，不掛 push / PR。
+7. **共用極簡 Frontmatter Schema（2027-01-02 定案）**：兩條通道共用 `id`（必填，
+   `YYYYMMDD-HHmmss` 台灣時間 `+08:00`）與 `publish_sns` 陣列（允許值：`cf-pages`、
+   `gh-pages`、`fb`、`ig`、`threads`、`kemori`）。本通道僅匯出含 `gh-pages` 的筆記，
+   並於 export 階段自動由 `id` 推導 `date`、由檔名推導 `title`（`index.md` 採站名
+   `FireWolf Notes`），再注入 `publish: true` 供 Quartz 建置。
 
 ## 架構
 
 ```text
 blog-vault (private，正本，Obsidian vault)
 ├── *.md / <子資料夾>/          所有 Markdown 筆記（含 private）直接放根目錄下
-├── index.md                    公開首頁（標 visibility: public）
+├── index.md                    公開首頁（標 id + publish_sns: [gh-pages]）
 └── （不含任何 GitHub Pages / Quartz 相關檔案）
 
 blog (public，本 repo)
@@ -53,7 +58,7 @@ blog (public，本 repo)
 GitHub Actions runner（手動觸發）
   checkout blog（本 repo：workflow、Quartz 設定、export script）
   checkout blog-vault（read-only PAT，只當資料來源）
-    → export staging（從 blog-vault 根目錄掃描，套用排除清單，只出 visibility: public）
+    → export staging（從 blog-vault 根目錄掃描，套用排除清單，只出 publish_sns 含 gh-pages）
     → staging leak check
     → Quartz build（釘版）
     → artifact leak check
@@ -69,25 +74,27 @@ Quartz `baseUrl` 設 `firewolf-log.github.io/blog`（RSS / sitemap 需要）。
 擋不住檔案進 public repo 或其 git history，所以 private 內容永遠不離開
 blog-vault 與 CI runner 的暫存區。
 
-Export 規則（fail-closed，2026-12-30 本機原型已驗證）：
+Export 規則（fail-closed，2026-12-30 本機原型驗證，2027-01-02 對齊共用 Schema）：
 
 - 掃描來源為 `blog-vault` 根目錄，並套用明確的排除清單（例如 `site/`、`scripts/`、
   `docs/`、`.obsidian/`、`.trash/`、`.github/`、`node_modules/`，以及根目錄系統檔
   `README.md`、`AGENTS.md`、`MEMORY.md` 等），避免系統檔被當成筆記處理或在 leak
   check 造成誤報。
-- 只匯出 `visibility: public` 且非 `draft: true` 的筆記；沒標記 = 不匯出。
-- Frontmatter 用 allowlist 重建（title / date / created / tags / aliases /
-  description），寫入 Quartz 的 `publish: true`；
-  `visibility`、`syndicate`、`posted` 等內部欄位不進 staging。
+- 只匯出 `publish_sns` 為 YAML 陣列且包含 `gh-pages`（所有陣列值皆在允許清單內）
+  並具備合法 `id`（`YYYYMMDD-HHmmss`，不可重複）的筆記；未標記、空陣列或僅標
+  `cf-pages`／SNS 平台 = 不匯出。
+- Frontmatter 由 export 重新生成極簡欄位：`title`（取自檔名去 `.md` 及可選 `<id>-`
+  前綴；`index.md` 固定 `FireWolf Notes`）、`date`（由 `id` 推導 ISO 8601 `+08:00`）、
+  `publish: true`；`publish_sns` 與 `id` 等內部欄位絕不進 staging。
 - 附件只帶被公開筆記引用到的，路徑以 `blog-vault` 根目錄為基準一併改寫。
 - 公開筆記 wikilink 到非公開筆記 → 整批中止，列出連結待修，
   不默默斷鏈、不洩漏 private 標題。
 - Leak check 掃 staging 與 build artifact（含搜尋索引、RSS、sitemap）：
-  非公開筆記的標題、檔名、內部欄位字串任一命中就中止、不 deploy。
+  非公開筆記的 ID、標題、檔名、內部欄位字串任一命中就中止、不 deploy。
 - Quartz 端第二層：啟用 ExplicitPublish（只 build `publish: true`），
   `publishAssets: referenced`（只公開被引用附件）。
 
-已知限制：leak check 掃標題/檔名/欄位字串，不掃 private 內文行；
+已知限制：leak check 掃 ID/標題/檔名/欄位字串，不掃 private 內文行；
 公開內文若手寫 private 內容的句子擋不下來，靠發佈前人工看 diff。
 取消公開後重 build 可從網站移除，但已公開內容在 git history / 部署歷史
 拿不回來，發佈當下就是不可逆點。
@@ -117,9 +124,9 @@ Export 規則（fail-closed，2026-12-30 本機原型已驗證）：
 
 ## 手動發佈流程
 
-1. 在 blog-vault 根目錄（或其筆記子資料夾）把要分享的筆記標 `visibility: public`
-   （frontmatter 至少含 title 與 date；staging 沒有 git history，
-   日期靠 frontmatter），commit 到 blog-vault。
+1. 在 blog-vault 根目錄（或其筆記子資料夾）把要分享的筆記加上 frontmatter：
+   `id: YYYYMMDD-HHmmss` 與 `publish_sns: [gh-pages]`（或 `[cf-pages, gh-pages]`），
+   commit 到 blog-vault。
 2. 到本 repo 的 Actions 手動觸發 deploy workflow。
 3. 看 workflow 的 export 報告（新增/變更/移除清單）與 leak check 結果。
 4. 開網站驗證：新筆記在站上；已知 private 筆記不在站上、

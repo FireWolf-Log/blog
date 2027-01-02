@@ -10,12 +10,12 @@ Quartz + GitHub Pages **備用發佈通道**（手動觸發、只發佈精選公
 - **正本在 `FireWolf-Log/blog-vault`（private）**：本 repo 不放任何真實 Markdown 筆記、不留私人資料，也不 commit build artifact。
 - **手動觸發（`workflow_dispatch`）**：不掛 `push` / `pull_request` 自動部署。
 - **Fail-closed 匯出 + 雙重 Leak Check**：
-  1. 只匯出 `visibility: public` 且非 `draft: true` 的筆記（須具備 `title` 與 `date` / `created`）。
-  2. Frontmatter 採 allowlist 重建（`title`、`date`、`created`、`tags`、`aliases`、`description`）並寫入 `publish: true`，剝除 `visibility`、`syndicate`、`posted` 等內部欄位。
+  1. 只匯出 `publish_sns` 陣列包含 `gh-pages`（固定允許值：`cf-pages`、`gh-pages`、`fb`、`ig`、`threads`、`kemori`）且具備合法必填 `id`（`YYYYMMDD-HHmmss`，台灣時間 `+08:00`）的筆記。
+  2. Staging Frontmatter 由 export 自動重建為 `title`（取自檔名，`index.md` 為 `FireWolf Notes`）、`date`（由 `id` 推導）與 `publish: true`，徹底剝除 `publish_sns`、`id` 等內部欄位。
   3. 公開筆記連結到非公開筆記或系統檔時整批中止。
   4. 匯出完成後立即刪除私有 `blog-vault` checkout，再交由釘版 Quartz（`v5.6.0`）建置。
   5. Staging 與最終建置產物（HTML、搜尋索引 `contentIndex.json`、RSS、sitemap）皆通過 leak check 後才上傳與部署 GitHub Pages。
-  6. CI log 預設不印出任何私人筆記的檔名或標題。
+  6. CI log 預設不印出任何私人筆記的檔名、ID 或標題。
 
 ## 目錄結構
 
