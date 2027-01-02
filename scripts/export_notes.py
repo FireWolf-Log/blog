@@ -4,13 +4,16 @@
 Security boundaries:
 - Scans blog-vault from its repository root with an explicit ignore list for
   non-note system directories and root system files.
-- Exports ONLY notes with `visibility: public` and without truthy `draft`.
-- Rebuilds frontmatter with a strict allowlist and injects `publish: true`.
+- Exports ONLY notes whose `publish_sns` YAML array contains `gh-pages` and
+  that carry a valid required `id` (`YYYYMMDD-HHmmss`, Taiwan `+08:00`).
+- Rebuilds minimal Quartz frontmatter (`title`, `date`, `publish: true`)
+  derived from filename and `id`; strips all internal fields (`publish_sns`,
+  `id`, etc.).
 - Aborts the entire batch if any public note links to a private note or ignored
   system file, or attempts path traversal.
 - Copies ONLY attachments referenced by exported public notes.
 - Verifies both staging and Quartz build artifacts for privacy leaks.
-- Never prints private note filenames or titles to stdout/stderr unless
+- Never prints private note filenames, IDs, or titles to stdout/stderr unless
   `--verbose-private` is explicitly passed (safe for public CI logs).
 """
 
@@ -57,24 +60,36 @@ IGNORED_ROOT_FILES: frozenset[str] = frozenset(
     }
 )
 
-# Strict allowlist of frontmatter fields carried into Quartz staging.
+# Fixed allowlist for `publish_sns` shared with blog-vault (Cloudflare Pages + SNS).
+ALLOWED_PLATFORMS: frozenset[str] = frozenset(
+    {
+        "cf-pages",
+        "gh-pages",
+        "fb",
+        "ig",
+        "threads",
+        "kemori",
+    }
+)
+GH_PAGES_TARGET = "gh-pages"
+ID_PATTERN = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$")
+TAIWAN_OFFSET = "+08:00"
+DEFAULT_INDEX_TITLE = "FireWolf Notes"
+
+# Strict allowlist of frontmatter keys emitted into Quartz staging.
 ALLOWED_FRONTMATTER_KEYS: tuple[str, ...] = (
     "title",
     "date",
-    "created",
-    "tags",
-    "aliases",
-    "description",
 )
 
 # Internal fields that must never survive into staging or Quartz output.
 FORBIDDEN_INTERNAL_KEYS: frozenset[str] = frozenset(
     {
+        "publish_sns",
         "visibility",
         "syndicate",
         "posted",
         "draft",
-        "publish_sns",
     }
 )
 
@@ -115,8 +130,9 @@ def parse_frontmatter(raw_text: str, rel_posix: str) -> tuple[dict[str, Any] | N
     """Parse YAML frontmatter from raw Markdown text.
 
     Returns (frontmatter_dict_or_none, body_text, had_parse_error).
-    If a file appears to declare `visibility: public` but its YAML is malformed,
-    raises ExportError so broken public posts fail loudly rather than silently.
+    If a file appears to declare `publish_sns` targeting `gh-pages` but its YAML
+    is malformed, raises ExportError so broken public posts fail loudly rather
+    than silently.
     """
     text = raw_text.lstrip("\ufeff")
     if EMPTY_FRONTMATTER_RE.match(text):
@@ -133,9 +149,11 @@ def parse_frontmatter(raw_text: str, rel_posix: str) -> tuple[dict[str, Any] | N
     try:
         parsed = yaml.safe_load(raw_yaml)
     except yaml.YAMLError as exc:
-        if re.search(r"^\s*visibility\s*:\s*['\"]?public['\"]?\s*$", raw_yaml, re.MULTILINE):
+        if re.search(r"^\s*publish_sns\s*:", raw_yaml, re.MULTILINE) and re.search(
+            r"\bgh-pages\b", raw_yaml, re.IGNORECASE
+        ):
             raise ExportError(
-                f"Malformed YAML frontmatter in public note '{rel_posix}': {exc}"
+                f"Malformed YAML frontmatter in gh-pages note '{rel_posix}': {exc}"
             ) from exc
         return None, body, True
 
@@ -146,70 +164,97 @@ def parse_frontmatter(raw_text: str, rel_posix: str) -> tuple[dict[str, Any] | N
     return parsed, body, False
 
 
-def is_truthy_draft(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in {"true", "yes", "1"}
-    if isinstance(value, (int, float)):
-        return bool(value)
-    return False
-
-
-def is_exportable_public(fm: dict[str, Any] | None) -> bool:
-    """Fail-closed eligibility check: visibility == 'public' and draft not truthy."""
+def is_exportable_public(fm: dict[str, Any] | None, rel_posix: str) -> bool:
+    """Fail-closed eligibility check: `publish_sns` is a YAML array containing `gh-pages`."""
     if not isinstance(fm, dict):
         return False
-    visibility = fm.get("visibility")
-    if not isinstance(visibility, str) or visibility.strip() != "public":
+
+    raw_publish_sns = fm.get("publish_sns")
+    if raw_publish_sns is None:
         return False
-    if is_truthy_draft(fm.get("draft", False)):
+
+    if isinstance(raw_publish_sns, str):
+        if raw_publish_sns.strip().lower() == GH_PAGES_TARGET:
+            raise ExportError(
+                f"Note '{rel_posix}' sets publish_sns as a string. "
+                "Use a YAML array instead, e.g. publish_sns: [gh-pages]."
+            )
         return False
+
+    if not isinstance(raw_publish_sns, list):
+        return False
+
+    normalized = [
+        str(item).strip().lower()
+        for item in raw_publish_sns
+        if item is not None and str(item).strip()
+    ]
+    if GH_PAGES_TARGET not in normalized:
+        return False
+
+    invalid = sorted({platform for platform in normalized if platform not in ALLOWED_PLATFORMS})
+    if invalid:
+        allowed_str = ", ".join(sorted(ALLOWED_PLATFORMS))
+        raise ExportError(
+            f"Public note '{rel_posix}' has unsupported publish_sns target(s): "
+            f"{', '.join(invalid)}. Allowed values: {allowed_str}."
+        )
+
     return True
 
 
-def normalize_frontmatter_value(value: Any) -> Any:
-    """Convert dates/nested structures into clean YAML-safe values."""
-    if isinstance(value, datetime.datetime):
-        return value.isoformat()
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    if isinstance(value, list):
-        return [normalize_frontmatter_value(v) for v in value]
-    if isinstance(value, dict):
-        return {str(k): normalize_frontmatter_value(v) for k, v in value.items()}
-    return value
-
-
-def build_sanitized_frontmatter(fm: dict[str, Any], rel_posix: str) -> dict[str, Any]:
-    """Rebuild frontmatter with strict allowlist and inject `publish: true`."""
-    title = fm.get("title")
-    if not isinstance(title, str) or not title.strip():
+def parse_post_id(raw_id: Any, rel_posix: str) -> tuple[str, str]:
+    """Validate required `id` (`YYYYMMDD-HHmmss`) and derive ISO 8601 date (+08:00)."""
+    post_id = "" if raw_id is None else str(raw_id).strip()
+    match = ID_PATTERN.match(post_id)
+    if not match:
         raise ExportError(
-            f"Public note '{rel_posix}' is missing required non-empty 'title' in frontmatter."
+            f"Public note '{rel_posix}' has missing or invalid id '{post_id}'. "
+            "Expected format: YYYYMMDD-HHmmss (e.g. 20270101-120000)."
         )
 
-    has_date = False
-    for date_key in ("date", "created"):
-        val = fm.get(date_key)
-        if isinstance(val, (datetime.date, datetime.datetime)):
-            has_date = True
-            break
-        if isinstance(val, str) and val.strip():
-            has_date = True
-            break
-    if not has_date:
+    y, m, d, hh, mm, ss = (int(part) for part in match.groups())
+    try:
+        datetime.datetime(y, m, d, hh, mm, ss)
+    except ValueError as exc:
         raise ExportError(
-            f"Public note '{rel_posix}' is missing required 'date' (or 'created') in frontmatter "
-            "(staging has no git history)."
-        )
+            f"Public note '{rel_posix}' has an out-of-range timestamp id '{post_id}'."
+        ) from exc
 
-    sanitized: dict[str, Any] = {}
-    for key in ALLOWED_FRONTMATTER_KEYS:
-        if key in fm and fm[key] is not None:
-            sanitized[key] = normalize_frontmatter_value(fm[key])
-    sanitized["publish"] = True
-    return sanitized
+    iso_date = f"{y:04d}-{m:02d}-{d:02d}T{hh:02d}:{mm:02d}:{ss:02d}{TAIWAN_OFFSET}"
+    return post_id, iso_date
+
+
+def derive_title(post_id: str, rel_path: Path) -> str:
+    """Derive Quartz display title from filename stem (or site title for index.md)."""
+    if rel_path.as_posix().lower() == "index.md":
+        return DEFAULT_INDEX_TITLE
+
+    stem = rel_path.stem.strip()
+    if not stem or stem == post_id:
+        return post_id
+
+    prefix = f"{post_id}-"
+    if stem.startswith(prefix):
+        without_prefix = stem[len(prefix) :].strip()
+        if without_prefix:
+            return without_prefix
+    return stem
+
+
+def build_sanitized_frontmatter(
+    fm: dict[str, Any], rel_path: Path
+) -> tuple[str, dict[str, Any]]:
+    """Validate `id`, derive Quartz frontmatter (`title`, `date`), and inject `publish: true`."""
+    rel_posix = rel_path.as_posix()
+    post_id, iso_date = parse_post_id(fm.get("id"), rel_posix)
+    title = derive_title(post_id, rel_path)
+    sanitized: dict[str, Any] = {
+        "title": title,
+        "date": iso_date,
+        "publish": True,
+    }
+    return post_id, sanitized
 
 
 def render_markdown(frontmatter: dict[str, Any], body: str) -> str:
@@ -420,20 +465,25 @@ class VaultIndex:
 
 
 def collect_private_strings(fm: dict[str, Any] | None, rel_path: Path) -> tuple[list[str], str]:
-    """Collect private note titles/aliases and filename stem for leak checking."""
-    titles: list[str] = []
+    """Collect private note IDs/titles/aliases and filename stem for leak checking."""
+    tokens: list[str] = []
     if isinstance(fm, dict):
+        raw_id = fm.get("id")
+        if raw_id is not None:
+            id_str = str(raw_id).strip()
+            if id_str:
+                tokens.append(id_str)
         title = fm.get("title")
         if isinstance(title, str) and title.strip():
-            titles.append(title.strip())
+            tokens.append(title.strip())
         aliases = fm.get("aliases")
         if isinstance(aliases, str) and aliases.strip():
-            titles.append(aliases.strip())
+            tokens.append(aliases.strip())
         elif isinstance(aliases, list):
             for item in aliases:
                 if isinstance(item, str) and item.strip():
-                    titles.append(item.strip())
-    return titles, rel_path.stem
+                    tokens.append(item.strip())
+    return tokens, rel_path.stem
 
 
 def export_vault(
@@ -450,13 +500,28 @@ def export_vault(
 
     index = VaultIndex(source_root)
     public_entries: list[dict[str, Any]] = []
+    seen_public_ids: dict[str, str] = {}
     private_paths: list[str] = []
     private_titles_set: set[str] = set()
     private_stems_set: set[str] = set()
     ignored_count = 0
 
-    all_files = sorted(p for p in source_root.rglob("*") if p.is_file())
-    for file_path in all_files:
+    all_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(source_root):
+        rel_dir = Path(dirpath).relative_to(source_root)
+        # Prune heavy ignored/build directories while keeping top-level ignored files indexed.
+        pruned_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in {".git", "node_modules", ".astro"}:
+                continue
+            if rel_dir.parts == ("site",) and d == "dist":
+                continue
+            pruned_dirs.append(d)
+        dirnames[:] = pruned_dirs
+        for fname in sorted(filenames):
+            all_files.append(Path(dirpath) / fname)
+
+    for file_path in sorted(all_files):
         rel_path = file_path.relative_to(source_root)
         rel_posix = rel_path.as_posix()
 
@@ -472,12 +537,18 @@ def export_vault(
         raw_text = file_path.read_text(encoding="utf-8")
         fm, body, _ = parse_frontmatter(raw_text, rel_posix)
 
-        if is_exportable_public(fm):
+        if is_exportable_public(fm, rel_posix):
             assert fm is not None
-            sanitized_fm = build_sanitized_frontmatter(fm, rel_posix)
+            post_id, sanitized_fm = build_sanitized_frontmatter(fm, rel_path)
+            if post_id in seen_public_ids:
+                raise ExportError(
+                    f"Duplicate public post id '{post_id}' in '{rel_posix}' and '{seen_public_ids[post_id]}'."
+                )
+            seen_public_ids[post_id] = rel_posix
             index.register(rel_posix, "public_md")
             public_entries.append(
                 {
+                    "id": post_id,
                     "path": rel_posix,
                     "stem": rel_path.stem,
                     "title": str(sanitized_fm["title"]),
@@ -495,12 +566,15 @@ def export_vault(
                 private_stems_set.add(stem)
 
     if not public_entries:
-        raise ExportError("No public notes (visibility: public) found to export; aborting.")
+        raise ExportError(
+            "No public notes (publish_sns containing 'gh-pages') found to export; aborting."
+        )
 
     public_paths = {entry["path"] for entry in public_entries}
     if "index.md" not in public_paths:
         raise ExportError(
-            "Required homepage 'index.md' with 'visibility: public' was not found at blog-vault root."
+            "Required homepage 'index.md' with 'publish_sns' containing 'gh-pages' "
+            "was not found at blog-vault root."
         )
 
     # Scan links in every public note; abort entire batch on any disallowed link
@@ -860,7 +934,7 @@ def check_artifact(
 
             # Ensure internal frontmatter property labels didn't render into Quartz note properties
             if suffix == ".html":
-                for forbidden in ("visibility", "syndicate", "posted"):
+                for forbidden in sorted(FORBIDDEN_INTERNAL_KEYS):
                     if re.search(
                         rf'data-property-key=["\']{forbidden}["\']',
                         scan_text,
